@@ -6,18 +6,29 @@ module.exports = async (req, res) => {
   const prompt = req.body && req.body.prompt;
   if (typeof prompt !== 'string' || !prompt || prompt.length > 12000)
     return res.status(400).json({ error: 'Permintaan kosong atau terlalu panjang.' });
-  const model = process.env.GEMINI_MODEL || 'gemini-flash-latest';
-  try {
-    const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
-      body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: prompt }] }] }),
-    });
-    const j = await r.json();
-    if (!r.ok) return res.status(502).json({ error: 'AI menolak permintaan: ' + ((j.error && j.error.message) || r.status) });
-    const text = (j.candidates?.[0]?.content?.parts || []).map(p => p.text || '').join('');
-    return res.status(200).json({ text });
-  } catch (e) {
-    return res.status(502).json({ error: 'Tidak bisa menghubungi layanan AI.' });
+  // Model utama dulu; kalau sibuk, coba sekali lagi lalu pindah ke model cadangan.
+  const utama = process.env.GEMINI_MODEL || 'gemini-flash-latest';
+  const cadangan = process.env.GEMINI_FALLBACK_MODEL || 'gemini-3.5-flash-lite';
+  const urutan = [utama, utama, cadangan, cadangan];
+  let pesan = 'Tidak bisa menghubungi layanan AI.';
+  for (let i = 0; i < urutan.length; i++) {
+    try {
+      const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${urutan[i]}:generateContent`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+        body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: prompt }] }] }),
+      });
+      const j = await r.json();
+      if (r.ok) {
+        const text = (j.candidates?.[0]?.content?.parts || []).map(p => p.text || '').join('');
+        return res.status(200).json({ text });
+      }
+      pesan = 'AI menolak permintaan: ' + ((j.error && j.error.message) || r.status);
+      if (![429, 500, 503].includes(r.status)) break;
+    } catch (e) {
+      pesan = 'Tidak bisa menghubungi layanan AI.';
+    }
+    if (i < urutan.length - 1) await new Promise(ok => setTimeout(ok, 1000));
   }
+  return res.status(502).json({ error: pesan });
 };
